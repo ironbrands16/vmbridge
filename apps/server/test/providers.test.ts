@@ -30,7 +30,7 @@ describe("sizes", () => {
   });
 
   test("providers that need a disk size get one with every size", () => {
-    for (const id of ["agent37", "daytona", "microsandbox", "vast"] as const) {
+    for (const id of ["agent37", "cubicle", "daytona", "microsandbox", "vast"] as const) {
       expect(providers[id].sizes.filter((size) => !size.diskGb)).toEqual([]);
     }
   });

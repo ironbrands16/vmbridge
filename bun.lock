@@ -53,6 +53,7 @@
       "dependencies": {
         "@beadrun/sdk": "0.2.2",
         "@boxd-sh/sdk": "0.3.3",
+        "@cubicle-hq/sdk": "0.5.2",
         "@microsandbox/agent-client": "0.8.7",
         "@opencoredev/sandbox-sdk": "1.6.0",
         "@vmbridge/contracts": "workspace:*",
@@ -123,6 +124,8 @@
     "@connectrpc/connect": ["@connectrpc/connect@2.4.2", "", { "peerDependencies": { "@bufbuild/protobuf": "^2.7.0" } }, "sha512-ohZcxVOCxUsBfb7j6odZFsJivykWRkqCQLv76tOlBp+3ni35SRiIqLcFZoUjB1NmzHLzuYNE5lzx5Q2Jg0QEqg=="],
 
     "@connectrpc/connect-web": ["@connectrpc/connect-web@2.4.2", "", { "peerDependencies": { "@bufbuild/protobuf": "^2.7.0", "@connectrpc/connect": "2.4.2" } }, "sha512-HTWIF8yQkJJ0vK1bBNfVultO7dnmKkc3xuG6ByOhqtCld3BEfntAJzFDRInDEDgey3+kh1s/87EV8sfWCdWRjg=="],
+
+    "@cubicle-hq/sdk": ["@cubicle-hq/sdk@0.5.2", "", {}, "sha512-zOG0dvHc2030lM60uzWgHbAIPV0G9QhvuuI10Etdb6IqDgCu+2gTB0blKYG93oFGCsPxxKnQmCE/NwG50P0Iyw=="],
 
     "@dimforge/rapier3d-compat": ["@dimforge/rapier3d-compat@0.12.0", "", {}, "sha512-uekIGetywIgopfD97oDL5PfeezkFpNhwlzlaEYNOA0N6ghdsOvh/HYjSMek5Q2O1PYvRSDFcqFVJl4r4ZBwOow=="],
 

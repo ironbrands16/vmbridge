@@ -8,6 +8,7 @@ import aws from "./assets/providers/aws.svg";
 import bead from "./assets/providers/bead.svg";
 import boat from "./assets/providers/boat.svg";
 import boxd from "./assets/providers/boxd.svg";
+import cubicle from "./assets/providers/cubicle.svg";
 import daytona from "./assets/providers/daytona.png";
 import e2b from "./assets/providers/e2b.png";
 import freestyle from "./assets/providers/freestyle.png";
@@ -41,6 +42,7 @@ const providerLogos: Record<string, { src: string; tile: string; inset: string }
   boxd: { src: boxd, tile: "bg-black", inset: "p-[24%]" },
   instabox: { src: instabox, tile: "bg-black", inset: "" },
   kubi: { src: kubi, tile: "bg-black", inset: "p-[18%]" },
+  cubicle: { src: cubicle, tile: "bg-black", inset: "p-[8%]" },
   microsandbox: { src: microsandbox, tile: "bg-[#111113]", inset: "p-[12%]" },
   railway: { src: railway, tile: "bg-[#13111c]", inset: "p-[20%]" },
   daytona: { src: daytona, tile: "bg-black", inset: "" },

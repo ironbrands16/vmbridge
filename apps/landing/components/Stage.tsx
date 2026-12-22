@@ -26,7 +26,7 @@ export const steps: Step[] = [
   },
   {
     title: "Choose a provider",
-    body: "Paste a key for Instabox, Agent37, boxd, Daytona, Boat, Railway, E2B, Freestyle, Superserve, Kubi, Vast.ai, microsandbox or bead in the dashboard. Pick a VM size and how long a VM may sit idle.",
+    body: "Paste a key for Instabox, Agent37, boxd, Daytona, Boat, Railway, E2B, Freestyle, Superserve, Kubi, Vast.ai, microsandbox, Cubicle or bead in the dashboard. Pick a VM size and how long a VM may sit idle.",
     links: [false, false],
     paired: false,
     vm: "pick",

@@ -9,6 +9,7 @@
     "@beadrun/sdk": "0.2.2",
     "@opencoredev/sandbox-sdk": "1.6.0",
     "@boxd-sh/sdk": "0.3.3",
+    "@cubicle-hq/sdk": "0.5.2",
     "@microsandbox/agent-client": "0.8.7",
     "aws4fetch": "1.0.20",
     "railway": "3.17.0"

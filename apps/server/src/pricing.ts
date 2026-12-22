@@ -87,6 +87,18 @@ const published: Record<ProviderId, Published> = {
     plans: "Pay as you go, €30 credit when a card is added. Up to 100 VMs.",
     caveat: "boxd bills only busy vCPUs and memory in use, so the estimate is the most it could cost.",
   },
+  cubicle: {
+    currency: "USD",
+    source: "https://cubicle.sh/pricing",
+    asOf: "2026-12-22",
+    running: { vcpuHour: 0.0036, gibHour: 0.0012 },
+    asleep: 0,
+    storageGibMonth: null,
+    sleeping: "Free. A paused VM keeps its disk and memory at no charge.",
+    snapshots: "Free. The plan sets how many are kept: 3 on pay as you go, 50 on Team, 200 on Scale.",
+    plans: "Pay as you go has no monthly fee and is billed per second. Team is $50 a month and Scale $250, all of it paid back as VM time.",
+    caveat: "Pay as you go allows 2 and 4 vCPU machines and deletes a VM left asleep for 14 days. Team adds 8 vCPU, Scale 16 vCPU, and both keep sleeping VMs.",
+  },
   daytona: {
     currency: "USD",
     source: "https://www.daytona.io/pricing",

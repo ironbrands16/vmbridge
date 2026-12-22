@@ -9,6 +9,7 @@ const fakeValues: Record<ProviderId, Record<string, string>> = {
   aws: { accessKeyId: "AKIAFAKE", secretAccessKey: "fake" },
   boat: { apiKey: "boat_fake" },
   boxd: { apiKey: "bxd_fake" },
+  cubicle: { apiKey: "cbk_fake" },
   daytona: { apiKey: "dtn_fake" },
   e2b: { apiKey: "e2b_fake" },
   freestyle: { apiKey: "fs_fake" },
