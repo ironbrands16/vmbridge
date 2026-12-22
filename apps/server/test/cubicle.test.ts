@@ -210,19 +210,57 @@ describe("Cubicle commands", () => {
     expect(calls.some((call) => call.method === "DELETE")).toBe(true);
   });
 
+  test("stdin that doubles in size as JSON goes up as a file", async () => {
+    const { calls, provider } = fakeCubicle((call) => (call.method === "POST" ? { status: 202, json: done } : call.method === "GET" && !call.path.includes("/commands/") ? { json: {} } : call.method === "GET" && call.path.endsWith("cmd-1") ? { json: done } : { bytes: "" }));
+    await run(provider, { command: "cat", stdin: "\\".repeat(20_000) });
+    expect(calls.filter((call) => call.method === "PUT").length).toBe(2);
+    expect(JSON.parse(calls.find((call) => call.method === "POST")!.body).stdin).toBeUndefined();
+  });
+
+  test("a start Cubicle accepted but never answered is found by its script and cancelled", async () => {
+    let script = "";
+    let cancelled = false;
+    const { provider } = fakeCubicle((call) => {
+      if (call.method === "PUT") script = call.query.get("path") ?? script;
+      if (call.path.endsWith("/cancel")) cancelled = true;
+      if (call.method === "POST" && call.path === "/boxes/box-1/commands") return refused(400, "bad_request");
+      if (call.method === "GET" && call.path === "/boxes/box-1/commands") return { json: { items: [{ ...command("running"), argv: ["bash", script] }], next: null } };
+      if (call.method === "GET") return { json: command("cancelled") };
+      return { json: {} };
+    });
+    await expect(run(provider)).rejects.toBeInstanceOf(SandboxError);
+    expect(cancelled).toBe(true);
+  });
+
+  test("a start that ran out of time is not called stopped while its command may still run", async () => {
+    let script = "";
+    const { provider } = fakeCubicle((call) => {
+      if (call.method === "PUT") script = call.query.get("path") ?? script;
+      if (call.method === "POST" && call.path === "/boxes/box-1/commands") return { open: true };
+      if (call.path.endsWith("/cancel")) return refused(403, "forbidden");
+      if (call.method === "GET" && call.path === "/boxes/box-1/commands") return { json: { items: [{ ...command("running"), argv: ["bash", script] }], next: null } };
+      if (call.method === "GET") return refused(403, "forbidden");
+      return { json: {} };
+    });
+    await expect(run(provider, { timeoutMs: 50 })).rejects.toBeInstanceOf(SandboxError);
+  });
+
   test("a command past its timeout is cancelled, and is over before the call returns", async () => {
     let cancelled = false;
+    let readsAfterCancel = 0;
     const { calls, provider } = fakeCubicle((call) => {
       if (call.path.endsWith("/stdout") || call.path.endsWith("/stderr")) return { open: true };
       if (call.path.endsWith("/cancel")) cancelled = true;
       if (call.method === "POST") return { status: 202, json: command("running") };
-      if (call.method === "GET") return { json: command(cancelled ? "cancelled" : "running") };
+      // Still running on the first read after the cancel, as a command that takes a moment to die is.
+      if (call.method === "GET") return { json: command(cancelled && ++readsAfterCancel > 1 ? "cancelled" : "running") };
       return { json: {} };
     });
     const { result } = await run(provider, { command: "sleep 600", timeoutMs: 20 });
 
     expect(result).toEqual({ exitCode: null, timedOut: true });
     expect(cancelled).toBe(true);
+    expect(readsAfterCancel).toBeGreaterThan(1);
     // The script is removed too, in case the command was stopped before it could remove itself.
     expect(calls.some((call) => call.method === "DELETE" && call.path === "/boxes/box-1/files")).toBe(true);
   });

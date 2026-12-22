@@ -23,6 +23,7 @@ const timeoutMarginSeconds = 60;
 const inlineStdinBytes = 32 * 1024;
 /** How long a command may take to end once its output has, or once it was cancelled. */
 const settleMs = 60_000;
+const recentCommands = 20;
 // How long a new Box may take to run: Cubicle's own limits, 15 minutes when a snapshot's disk is copied first.
 const bootMs = 5 * 60_000;
 const busyMs = 15 * 60_000;
@@ -171,12 +172,29 @@ async function execute(cubicle: Cubicle, id: string, input: ExecInput): Promise<
 
   let stdin = input.stdin;
   let stdinPath: string | undefined;
-  if (stdin !== undefined && (stdin.includes("\0") || new TextEncoder().encode(stdin).length > inlineStdinBytes)) {
+  if (stdin !== undefined && (stdin.includes("\0") || new TextEncoder().encode(JSON.stringify(stdin)).length > inlineStdinBytes)) {
     stdinPath = `${script}.in`;
     stdin = undefined;
   }
   const discard = () => Promise.all([script, stdinPath].map((path) => path && files.remove(path).catch(() => {})));
 
+  // A start whose answer never arrived may still have been accepted. Its command is found in the Box's history by the
+  // script's path, which no other command has, and cancelled, so nothing runs on after the caller was told it failed.
+  // Only the newest commands are read, within a minute: the one looked for was sent a moment ago.
+  const cancelUnanswered = async () => {
+    let seen = 0;
+    for await (const command of commands.list({ limit: recentCommands, signal: AbortSignal.timeout(settleMs) })) {
+      if (command.argv[1] === script) {
+        const refused = await commands.cancel(command.id).then(() => undefined, (cause: unknown) => cause);
+        const ended = await commands.wait(command.id, { timeoutMs: settleMs }).catch(() => undefined);
+        if (!ended) throw refused ?? fail("Cubicle did not confirm that the command stopped.", "timeout", id);
+        return;
+      }
+      if (++seen >= recentCommands) return;
+    }
+  };
+
+  let sending = false;
   let started: Command;
   try {
     // An upload that hangs ends with the command's own time, or when the caller stops it.
@@ -194,9 +212,13 @@ async function execute(cubicle: Cubicle, id: string, input: ExecInput): Promise<
     if (sent) throw sent.cause;
     const timeoutSeconds = input.timeoutMs > 0 ? Math.min(maxCommandSeconds, Math.ceil(input.timeoutMs / 1000) + timeoutMarginSeconds) : maxCommandSeconds;
     // The key lets the SDK send the request again after a lost answer without running the command twice.
-    started = await commands.start(["bash", script], { stdin, timeoutSeconds, idempotencyKey: tag });
+    sending = true;
+    started = await commands.start(["bash", script], { stdin, timeoutSeconds, idempotencyKey: tag, signal: upload?.signal });
   } catch (cause) {
+    // Stopped is only reported when nothing was left running, or what was is confirmed over.
+    const settled = sending ? await cancelUnanswered().then(() => true, () => false) : false;
     await discard();
+    if (settled && over()) return stopped;
     throw mapError(cause, id);
   }
 
