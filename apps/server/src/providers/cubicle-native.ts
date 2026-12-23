@@ -47,16 +47,21 @@ const sizes: Record<BoxSize, { cpu: number; memoryMb: number; diskGb: number }> 
 const fail = (message: string, code: ErrorCode, sandboxId?: string, retryable = false) =>
   new SandboxError(message, { code, provider: "cubicle", sandboxId, retryable });
 
+/** Refused only for now: a snapshot is still being stored, or a Box is still being made from it. */
+const isBusy = (cause: unknown) => cause instanceof CubicleApiError && (cause.reason === "box_busy" || cause.reason === "in_use");
+
 const errno = (cause: CubicleApiError) => (typeof cause.detail.errno === "string" ? cause.detail.errno : undefined);
 
 function apiCode(cause: CubicleApiError): ErrorCode {
   if (cause.status === 401) return "auth";
   if (cause.status === 402 || cause.status === 429) return "quota";
   if (cause.status === 403) {
+    // A file the VM's user may not touch, not a refused API key.
+    if (errno(cause) === "EACCES" || errno(cause) === "EPERM") return "provider";
     if (cause.code === "plan_required" || cause.code === "quota_exceeded" || cause.code === "box_create_disabled") return "quota";
     return cause.code === "blocked" ? "unavailable" : "auth";
   }
-  if (cause.status === 404) return errno(cause) === "ENOENT" ? "file_not_found" : "not_found";
+  if (cause.status === 404) return errno(cause) === "ENOENT" || errno(cause) === "ENOTDIR" ? "file_not_found" : "not_found";
   // Every conflict, such as a Box that is not running or is busy with a snapshot. `sdkDriver` tries a wake again on this code.
   if (cause.status === 400 || cause.status === 409 || cause.status === 413) return "invalid_argument";
   if (cause.status === 503) return "unavailable";
@@ -78,7 +83,7 @@ function mapError(cause: unknown, sandboxId?: string): SandboxError {
   if (cause instanceof SandboxError) return cause;
   if (cause instanceof CubicleApiError) {
     const code = apiCode(cause);
-    const retryable = cause.status === 429 || cause.code === "capacity" || cause.reason === "box_busy" || cause.reason === "retry";
+    const retryable = cause.status === 429 || cause.code === "capacity" || isBusy(cause) || cause.reason === "retry";
     return fail(apiMessage(cause), code, sandboxId, retryable);
   }
   if (cause instanceof CubicleTimeoutError) return fail(`Cubicle took too long: ${cause.message}`, "timeout", sandboxId);
@@ -132,15 +137,18 @@ function boxSize(size: CreateInput["size"]): BoxSize | undefined {
 
 /**
  * Cubicle reports a snapshot as complete while it still copies it to durable storage, and until that ends it refuses to
- * delete the Box it came from, or the snapshot, as busy. Seen live: after a base snapshot of a new Box, deletes got a 409 for about 5 minutes.
+ * delete the Box it came from, or the snapshot, as busy. Seen live: after a base snapshot of a new Box, deletes got a 409
+ * for about 5 minutes. While a new Box is still being filled from the snapshot the refusal is `in_use` instead.
+ * `whileBusy` runs after each refusal, and may fail.
  */
-async function unbusy<T>(action: () => Promise<T>, limitMs = busyMs): Promise<T> {
+async function unbusy<T>(action: () => Promise<T>, limitMs = busyMs, whileBusy?: () => Promise<void>): Promise<T> {
   const deadline = Date.now() + limitMs;
   for (;;) {
     try {
       return await action();
     } catch (cause) {
-      if (!(cause instanceof CubicleApiError) || cause.reason !== "box_busy" || Date.now() >= deadline) throw cause;
+      if (!isBusy(cause) || Date.now() >= deadline) throw cause;
+      await whileBusy?.().catch(() => {});
       await new Promise((resolve) => setTimeout(resolve, busyStepMs));
     }
   }
@@ -149,9 +157,9 @@ async function unbusy<T>(action: () => Promise<T>, limitMs = busyMs): Promise<T>
 const quote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
 
 /**
- * The file a command runs from. Cubicle keeps each command's arguments and environment for 7 days where every member
- * of the organization can read them, so the command and its environment go up as a file only the VM's user can read,
- * which removes itself as it starts. The arguments Cubicle keeps are then only `bash` and the file's path.
+ * The file a command runs from. Cubicle keeps each command's arguments for 7 days where every member of the
+ * organization can read them, and its environment until it ends. So the command and its environment go up as a file only
+ * the VM's user can read, which removes itself as it starts. The arguments Cubicle keeps are then only `bash` and the file's path.
  */
 export function commandScript(input: Pick<ExecInput, "command" | "cwd" | "env">, self: string, stdinPath?: string) {
   const lines = [`rm -f -- ${quote(self)}`];
@@ -192,7 +200,7 @@ async function execute(cubicle: Cubicle, id: string, input: ExecInput): Promise<
     const refused = await commands.cancel(commandId, { signal: AbortSignal.timeout(settleMs) }).then(() => undefined, (cause: unknown) => cause);
     // Cubicle refuses to cancel a command that ended by itself a moment before. Only one that may still run is an error.
     const ended = await commands.wait(commandId, { timeoutMs: settleMs }).catch(() => undefined);
-    if (!ended) throw refused ?? fail("Cubicle did not confirm that the command stopped.", "timeout", id);
+    if (!ended) throw refused ? mapError(refused, id) : fail("Cubicle did not confirm that the command stopped.", "timeout", id);
   };
 
   // A start whose answer never arrived may still have been accepted. Its command is found in the Box's history by the
@@ -233,6 +241,8 @@ async function execute(cubicle: Cubicle, id: string, input: ExecInput): Promise<
   } catch (cause) {
     // Its files go first, so a command that still arrives finds nothing to run.
     await discard();
+    // Refused outright, so there is no command to look for, and the refusal says more than a timeout.
+    if (sentAt !== undefined && cause instanceof CubicleApiError && cause.status < 500) throw mapError(cause, id);
     // Stopped is only reported when the command is confirmed over.
     const settled = sentAt !== undefined && (await cancelUnanswered(sentAt).catch(() => false));
     if (over()) {
@@ -306,8 +316,6 @@ export function cubicleNative(apiKey: () => string, fetch?: Fetch, idleMs = down
   // The last request to make each port's preview. The next one waits for it: a forgotten request that reached Cubicle
   // late would replace the newer token.
   const making = new Map<string, Promise<unknown>>();
-  // Boxes whose delete Cubicle refuses for now as busy, tried again in the background.
-  const deleting = new Set<string>();
   const forget = (id: string) => {
     for (const name of previews.keys()) if (name.startsWith(`${id}:`)) previews.delete(name);
   };
@@ -354,7 +362,7 @@ export function cubicleNative(apiKey: () => string, fetch?: Fetch, idleMs = down
   const list = (labels: Record<string, string>) =>
     call(undefined, async () => {
       const found: SandboxInfo[] = [];
-      for await (const box of client().boxes.list({ labels, limit: 200 })) if (!deleting.has(box.id)) found.push(sandboxInfo(box));
+      for await (const box of client().boxes.list({ labels, limit: 200 })) found.push(sandboxInfo(box));
       return found;
     });
 
@@ -420,33 +428,24 @@ export function cubicleNative(apiKey: () => string, fetch?: Fetch, idleMs = down
     list,
 
     /**
-     * A busy Box is deleted in the background, as waiting would hold up the base snapshot it was just used for by
-     * minutes. `list` leaves it out meanwhile. If VM Bridge stops first, or it stays busy, `Fleet.reconcile` finds it.
+     * Returns once the Box is gone, which can take minutes while Cubicle still stores its snapshot. It is paused
+     * meanwhile, without its memory, so it costs nothing and does not count as a running Box.
      */
     async destroy(id) {
       forget(id);
-      if (deleting.has(id)) return;
-      const first = client();
-      try {
-        await first.boxes.delete(id);
-      } catch (cause) {
-        if (!(cause instanceof CubicleApiError) || cause.reason !== "box_busy") throw mapError(cause, id);
-        deleting.add(id);
-        // With the key saved by then, or this one once it is removed.
-        const current = () => {
-          try {
-            return client();
-          } catch {
-            return first;
-          }
-        };
-        void unbusy(() => current().boxes.delete(id))
-          .catch((error) => {
-            const failure = mapError(error, id);
-            if (failure.code !== "not_found") console.error(`[cubicle] Box ${id} is not deleted yet: ${failure.message}`);
-          })
-          .finally(() => deleting.delete(id));
-      }
+      let paused = false;
+      await call(id, () =>
+        unbusy(
+          () => client().boxes.delete(id),
+          busyMs,
+          async () => {
+            if (paused) return;
+            // Refused too while the snapshot is still being taken, so it is asked again until it works.
+            await client().boxes.pause(id, { includeMemory: false, wait: false, signal: AbortSignal.timeout(cleanupMs) });
+            paused = true;
+          },
+        ),
+      );
     },
 
     exec: (id, input) => execute(client(), id, input),

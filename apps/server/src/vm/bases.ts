@@ -33,6 +33,13 @@ export function chooseBase(base: BaseSnapshot | null, stamp: string, now: number
 export class Bases {
   private readonly building = new Map<string, { startedAt: number; done: Promise<void>; abort: AbortController }>();
   private readonly failures = new Map<string, { at: number; reason: string }>();
+  /** Deletes of build VMs under way, by sandbox. */
+  private readonly removing = new Map<string, Promise<void>>();
+  /**
+   * How long anything waits for a build VM to go. Most providers need seconds, and one VM can be all a plan allows.
+   * Cubicle can need minutes, while it stores the snapshot. The delete then goes on, with the VM on record.
+   */
+  removeWaitMs = 15_000;
 
   constructor(
     private readonly store: Store,
@@ -108,17 +115,11 @@ export class Bases {
   async drop(provider: ProviderId) {
     await Promise.allSettled([...this.building].filter(([key]) => key.startsWith(`${provider}:`)).map(([, build]) => build.done));
     for (const key of this.failures.keys()) if (key.startsWith(`${provider}:`)) this.failures.delete(key);
-    const driver = this.driver(provider);
     for (const { size, snapshot, builder } of this.store.bases(provider)) {
       if (snapshot) this.store.retireSnapshot(provider, snapshot);
-      try {
-        if (builder) await driver.destroy(builder);
-        this.store.deleteBase(provider, size);
-      } catch (error) {
-        // The build VM stays on record so `reap` deletes it on the next start.
-        this.store.saveBase(provider, size, { snapshot: null, stamp: null, createdAt: null });
-        this.record(provider, "delete base snapshot VM", "error", undefined, error);
-      }
+      if (!builder || (await this.removed(provider, size, builder))) this.store.deleteBase(provider, size);
+      // The build VM stays on record so `reap` deletes it on the next start.
+      else this.store.saveBase(provider, size, { snapshot: null, stamp: null, createdAt: null });
     }
     await this.sweep(provider);
   }
@@ -129,14 +130,47 @@ export class Bases {
    */
   async reap(provider?: ProviderId) {
     for (const base of this.store.builders(provider)) {
-      if (this.building.has(`${base.provider}:${base.size}`)) continue;
-      try {
-        await this.driver(base.provider).destroy(base.builder);
-        this.store.saveBase(base.provider, base.size, { builder: null });
-        this.record(base.provider, "delete base snapshot VM", "ok");
-      } catch (error) {
-        this.record(base.provider, "delete base snapshot VM", "error", undefined, error);
-      }
+      // One already being deleted was waited for when that began.
+      if (this.building.has(`${base.provider}:${base.size}`) || this.removing.has(base.builder)) continue;
+      await this.removed(base.provider, base.size, base.builder);
+    }
+  }
+
+  /** Deletes a build VM. It stays on record until the provider confirms it is gone. Callers share one delete. */
+  private remove(provider: ProviderId, size: VmSize, builder: string) {
+    let flight = this.removing.get(builder);
+    if (!flight) {
+      flight = (async () => {
+        try {
+          await this.driver(provider).destroy(builder);
+          // A newer build may have its own VM on record by now.
+          if (this.store.base(provider, size)?.builder === builder) this.store.saveBase(provider, size, { builder: null });
+          this.record(provider, "delete base snapshot VM", "ok");
+        } catch (error) {
+          this.record(provider, "delete base snapshot VM", "error", undefined, error);
+          throw error;
+        }
+      })().finally(() => this.removing.delete(builder));
+      this.removing.set(builder, flight);
+    }
+    return flight;
+  }
+
+  /** Whether a build VM is gone within `removeWaitMs`. */
+  private removed(provider: ProviderId, size: VmSize, builder: string) {
+    return this.intime(this.remove(provider, size, builder));
+  }
+
+  /** Whether some work succeeds within `removeWaitMs`. It goes on after that. */
+  private async intime(work: Promise<void>) {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const late = new Promise<boolean>((resolve) => {
+      timer = setTimeout(() => resolve(false), this.removeWaitMs);
+    });
+    try {
+      return await Promise.race([work.then(() => true, () => false), late]);
+    } finally {
+      clearTimeout(timer);
     }
   }
 
@@ -218,10 +252,7 @@ export class Bases {
       // Removed while the version resolved.
       if (!this.added(provider)) return false;
       const leftover = this.store.base(provider, size)?.builder;
-      if (leftover) {
-        await driver.destroy(leftover);
-        this.store.saveBase(provider, size, { builder: null });
-      }
+      if (leftover) await this.remove(provider, size, leftover);
       const key = `base-${crypto.randomUUID().replaceAll("-", "").slice(0, 12)}`;
       const box = await driver.create({ key, size: sizeOf(provider, size), labels: this.labels(), ports: [t3Port] });
       if (signal.aborted) {
@@ -242,18 +273,17 @@ export class Bases {
         }
       } finally {
         // On record until deleted, so the next build deletes it when this delete fails.
-        await driver.destroy(box.id).then(
-          () => {
-            // A newer build may have its own VM on record by now.
-            if (this.store.base(provider, size)?.builder === box.id) this.store.saveBase(provider, size, { builder: null });
-          },
-          (error) => this.record(provider, "delete base snapshot VM", "error", undefined, error),
-        );
+        await this.removed(provider, size, box.id);
+      }
+      if (signal.aborted) {
+        // Given up during that wait.
+        this.store.retireSnapshot(provider, snapshot);
+        signal.throwIfAborted();
       }
       const replaced = this.store.base(provider, size)?.snapshot;
       this.store.saveBase(provider, size, { snapshot, stamp: setupStamp(t3Version), createdAt: Date.now() });
       if (replaced && replaced !== snapshot) this.store.retireSnapshot(provider, replaced);
-      await this.sweep(provider);
+      await this.intime(this.sweep(provider));
       this.record(provider, `build ${size} base snapshot`, "ok", Math.round(performance.now() - started));
       return true;
     } catch (error) {

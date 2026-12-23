@@ -210,6 +210,29 @@ describe("base snapshots", () => {
     expect(store.base("boxd", "2x8")?.builder).toBeNull();
   });
 
+  test("a build VM slow to delete holds up neither the snapshot nor new VMs, and stays on record until it is gone", async () => {
+    const { fleet, store, driver, events } = setup();
+    fleet.bases.removeWaitMs = 20;
+    let release = () => {};
+    const held = new Promise<void>((resolve) => (release = resolve));
+    const destroy = driver.destroy;
+    let destroys = 0;
+    driver.destroy = async (id) => (destroys++, await held, destroy(id));
+    await fleet.create();
+    await fleet.bases.settled();
+    const builder = store.base("boxd", "2x8")?.builder;
+    expect(builder).toBeTruthy();
+    expect(store.base("boxd", "2x8")?.snapshot).toBe("snap1");
+
+    await fleet.create();
+    expect(events.at(-1)).toMatch(/ from snap1$/);
+    // The second create did not ask for the same delete again.
+    expect(destroys).toBe(1);
+    release();
+    await until(() => store.base("boxd", "2x8")?.builder === null);
+    expect(events).toContain(`destroy ${builder}`);
+  });
+
   test("a build VM left on record is deleted on start, even for a removed provider, and a running build's is not", async () => {
     const { fleet, store, driver, events } = setup();
     store.saveBase("e2b", "4x4", { builder: "orphan" });
@@ -235,6 +258,13 @@ describe("base snapshots", () => {
     expect(store.base("boxd", "2x8")).toEqual({ snapshot: null, stamp: null, createdAt: null, builder: "stuck" });
     expect(events).toContain("delete snap0");
 
+    // As for a provider whose driver cannot even open.
+    const open = fleet.driver;
+    fleet.driver = () => {
+      throw new Error("No API key.");
+    };
+    await fleet.bases.reap();
+    fleet.driver = open;
     driver.destroy = destroy;
     await fleet.bases.reap();
     expect(events).toContain("destroy stuck");
@@ -376,6 +406,23 @@ describe("setting up a provider", () => {
       "[base boxd:2x8] build started",
       expect.stringMatching(/^\[base boxd:2x8\] ready in \d+ s$/),
     ]);
+  });
+
+  test("a build given up while its VM is being deleted does not publish its snapshot", async () => {
+    const { fleet, store, driver } = setup();
+    let destroying = false;
+    driver.destroy = () => ((destroying = true), new Promise<undefined>(() => {}));
+    jest.useFakeTimers();
+    try {
+      fleet.prepareBase("boxd");
+      for (let i = 0; i < 200 && !destroying; i++) await new Promise((resolve) => setImmediate(resolve));
+      jest.advanceTimersByTime(baseSetupLimitMs);
+    } finally {
+      jest.useRealTimers();
+    }
+    await until(() => store.retiredSnapshots("boxd").includes("snap1"));
+    expect(store.base("boxd", "2x8")?.snapshot ?? null).toBeNull();
+    expect(fleet.setup("boxd").state).toBe("failed");
   });
 
   test("a build that hangs is given up at the limit: its VM is deleted and Retry builds again at once", async () => {

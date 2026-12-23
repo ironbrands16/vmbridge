@@ -31,6 +31,7 @@ function fakeCubicle(route: (call: Call) => Answer, key = () => "cbk_secret", id
       return new Response(new ReadableStream<Uint8Array>({ start: (controller) => signal?.addEventListener("abort", () => controller.error(signal.reason)) }));
     }
     if (answer.bytes !== undefined) return new Response(answer.bytes, { status: 200, headers: { "content-type": "application/octet-stream" } });
+    if (answer.status === 204) return new Response(null, { status: 204 });
     return Response.json(answer.json ?? {}, { status: answer.status ?? 200 });
   };
   return { calls, provider: cubicleNative(key, fetch, idleMs) };
@@ -159,46 +160,36 @@ describe("Cubicle commands", () => {
     expect(JSON.parse(calls.find((call) => call.method === "POST")!.body).stdin).toBeUndefined();
   });
 
-  test("a delete Cubicle refuses while a snapshot is still being stored goes on in the background", async () => {
+  test("a delete refused while a snapshot is stored or used pauses the Box and is done only once the Box is gone", async () => {
     let deletes = 0;
-    const { provider } = fakeCubicle((call) => {
-      if (call.path === "/boxes") return { json: { items: [box("running")], next: null } };
-      if (call.method !== "DELETE") return deletes === 3 ? refused(404, "not_found") : { json: box("running") };
-      return ++deletes <= 2 ? refused(409, "conflict", { reason: "box_busy" }) : { json: box("deleting") };
+    const { calls, provider } = fakeCubicle((call) => {
+      // Cubicle refuses the pause as well while it still takes the snapshot.
+      if (call.path.endsWith("/pause")) return deletes === 1 ? refused(409, "conflict", { reason: "box_busy" }) : { json: box("pausing") };
+      if (call.method !== "DELETE") return { json: box("running") };
+      deletes++;
+      return deletes > 3 ? { status: 204 } : refused(409, "conflict", { reason: deletes === 1 ? "box_busy" : "in_use" });
     });
-    expect(await provider.list({})).toHaveLength(1);
-    await provider.destroy("box-1");
-    // The background's first try follows at once.
-    await Bun.sleep(50);
-    expect(deletes).toBe(2);
-    // Neither listed as a leftover nor deleted twice meanwhile.
-    expect(await provider.list({})).toHaveLength(0);
-    await provider.destroy("box-1");
-    expect(deletes).toBe(2);
-    while (deletes < 3) await Bun.sleep(100);
+    const deleting = provider.destroy("box-1");
+    await Bun.sleep(100);
+    // Still on record at the caller, and still listed, while Cubicle holds the Box.
+    expect(await Promise.race([deleting.then(() => "done"), Bun.sleep(1).then(() => "waiting")])).toBe("waiting");
+    expect(deletes).toBe(1);
+    await deleting;
+    expect(deletes).toBe(4);
+    const pauses = calls.filter((call) => call.path.endsWith("/pause"));
+    // Asked again after the refusal, and not once it worked.
+    expect(pauses).toHaveLength(2);
+    expect(JSON.parse(pauses[0]!.body)).toMatchObject({ includeMemory: false });
   }, 15_000);
 
-  test("a delete in the background uses a key saved meanwhile, and the old one once the key is removed", async () => {
-    let key: string | null = "cbk_1";
-    const used: string[] = [];
-    const { provider } = fakeCubicle(
-      (call) => {
-        if (call.method !== "DELETE") return used.length > 3 ? refused(404, "not_found") : { json: box("running") };
-        used.push(call.headers.get("authorization") ?? "");
-        return used.length <= 3 ? refused(409, "conflict", { reason: "box_busy" }) : { json: box("deleting") };
-      },
-      () => {
-        if (!key) throw new Error("Enter a Cubicle API key.");
-        return key;
-      },
-    );
-    await provider.destroy("box-1");
-    await Bun.sleep(50);
-    key = "cbk_2";
-    while (used.length < 3) await Bun.sleep(100);
-    key = null;
-    while (used.length < 4) await Bun.sleep(100);
-    expect(used.map((value) => value.replace("Bearer ", ""))).toEqual(["cbk_1", "cbk_1", "cbk_2", "cbk_1"]);
+  test("a snapshot still used to make a Box is deleted once that is done", async () => {
+    let deletes = 0;
+    const { provider } = fakeCubicle((call) => {
+      if (call.method !== "DELETE") return refused(404, "not_found");
+      return ++deletes === 1 ? refused(409, "conflict", { reason: "in_use" }) : { status: 204 };
+    });
+    expect(await provider.deleteSnapshot("snap-1")).toBe(true);
+    expect(deletes).toBe(2);
   }, 15_000);
 
   test("a delete refused for another reason fails", async () => {
@@ -261,7 +252,7 @@ describe("Cubicle commands", () => {
     const { provider } = fakeCubicle((call) => {
       if (call.method === "PUT") script = call.query.get("path") ?? script;
       if (call.path.endsWith("/cancel")) cancelled = true;
-      if (call.method === "POST" && call.path === "/boxes/box-1/commands") return refused(400, "bad_request");
+      if (call.method === "POST" && call.path === "/boxes/box-1/commands") return refused(500, "internal");
       if (call.method === "GET" && call.path === "/boxes/box-1/commands") return { json: { items: [{ ...command("running"), argv: ["bash", script] }], next: null } };
       if (call.method === "GET") return { json: command("cancelled") };
       return { json: {} };
@@ -329,6 +320,30 @@ describe("Cubicle commands", () => {
     expect(result).toEqual({ exitCode: null, timedOut: true });
     expect(Date.now() - started).toBeLessThan(10_000);
   }, 15_000);
+
+  test("a start Cubicle refuses is reported as that, without a search of the command history", async () => {
+    const { calls, provider } = fakeCubicle((call) => {
+      if (call.method === "PUT") return { json: {} };
+      if (call.method === "POST" && call.path.endsWith("/commands")) return { ...refused(409, "conflict", { reason: "box_not_running" }), after: Bun.sleep(80) };
+      return { json: { items: [], next: null } };
+    });
+    // Its time is up by the time the refusal arrives, which must not turn it into a timeout.
+    await expect(run(provider, { timeoutMs: 60 })).rejects.toBeInstanceOf(SandboxError);
+    expect(calls.some((call) => call.method === "GET" && call.path.endsWith("/commands"))).toBe(false);
+  });
+
+  test("a cancel Cubicle refuses is tried once, not twice", async () => {
+    let cancels = 0;
+    const { provider } = fakeCubicle((call) => {
+      if (call.method === "PUT") return { json: {} };
+      if (call.path.endsWith("/cancel")) return (cancels++, refused(403, "forbidden"));
+      if (call.method === "POST") return { status: 201, json: command("running") };
+      if (call.path.endsWith("/stdout") || call.path.endsWith("/stderr")) return { open: true };
+      return refused(403, "forbidden");
+    });
+    await expect(run(provider, { timeoutMs: 50 })).rejects.toBeInstanceOf(SandboxError);
+    expect(cancels).toBe(1);
+  });
 
   test("a command past its timeout is cancelled, and is over before the call returns", async () => {
     let cancelled = false;
@@ -467,6 +482,16 @@ describe("Cubicle files", () => {
     await expect(provider.files.remove("box-1", "/tmp/.sandbox-sdk/runs/1", { recursive: true })).rejects.toBeInstanceOf(SandboxError);
     expect(Date.now() - started).toBeLessThan(10_000);
   }, 15_000);
+
+  test("a path through a file is a missing file, and a file the VM's user may not read is not a refused key", async () => {
+    const code = async (status: number, name: string, errno: string) => {
+      const { provider } = fakeCubicle(() => refused(status, name, { errno }));
+      return provider.files.read("box-1", "/x").then(() => "read", (error: SandboxError) => error.code);
+    };
+    expect(await code(404, "not_found", "ENOTDIR")).toBe("file_not_found");
+    expect(await code(403, "forbidden", "EACCES")).toBe("provider");
+    expect(await code(403, "forbidden", "EPERM")).toBe("provider");
+  });
 
   test("a missing file is told apart from a missing Box", async () => {
     const { provider } = fakeCubicle((call) => (call.query.get("path") === "/nope" ? refused(404, "not_found", { errno: "ENOENT" }) : refused(404, "not_found")));

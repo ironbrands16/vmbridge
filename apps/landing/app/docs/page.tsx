@@ -448,8 +448,8 @@ bun run compile        # dist/vmbridge
                   </>,
                   <>
                     <strong>Cubicle</strong> saves memory when a VM sleeps, so T3 keeps running through a wake, and a sleeping VM costs nothing. Its
-                    pay-as-you-go plan deletes a VM left asleep for 14 days. Commands and their environment go up as files, so they stay out of
-                    Cubicle&apos;s command history.
+                    pay-as-you-go plan deletes a VM left asleep for 14 days. Commands go up as files, so they stay out of Cubicle&apos;s
+                    command history.
                   </>,
                   <>
                     <strong>Superserve</strong> and <strong>Kubi</strong> have one machine size. Some sizes need a paid plan: 8 and 16 vCPU on <strong>Boat</strong> and <strong>Cubicle</strong>, anything above 4 vCPU, 8 GB on <strong>Freestyle</strong>, and any size but 4 vCPU, 8 GB on <strong>Instabox</strong>. The provider refuses a size the plan does not allow.
