@@ -6,7 +6,7 @@ import { GithubIcon, LinkSquare02Icon, Plug01Icon, Robot01Icon } from "@hugeicon
 import { agentKinds, boatOutcomes, type AgentAuthMethod, type AgentKind, type AgentProfile, type ClaudeLogin, type CodexLogin, type GitHubAccount, type Overview, type ProviderField, type ProviderId, type ProviderInfo, type SelectOption } from "@vmbridge/contracts";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Field, FieldContent, FieldDescription, FieldError, FieldGroup, FieldLabel, FieldTitle } from "@/components/ui/field";
+import { Field, FieldContent, FieldDescription, FieldError, FieldGroup, FieldLabel, FieldLegend, FieldSet, FieldTitle } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import { Item, ItemActions, ItemContent, ItemDescription, ItemMedia, ItemTitle } from "@/components/ui/item";
 import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
@@ -121,7 +121,7 @@ function ProviderSetup({ provider, busy, onRetry }: { provider: ProviderInfo; bu
   );
 }
 
-/** Every provider, and the chosen one's settings. `bare` leaves out the list's heading, for onboarding's own. */
+/** Every provider, and the chosen one's settings. `bare` is for onboarding: no list heading, and the recommended ones in a group above the rest. */
 export function Providers({ overview, bare }: { overview: Overview; bare?: boolean }) {
   const [list, setList] = useState<ProviderInfo[]>([]);
   const [chosen, setChosen] = useState<ProviderId | null>(overview.defaultProvider);
@@ -155,29 +155,46 @@ export function Providers({ overview, bare }: { overview: Overview; bare?: boole
   const provider = live.find((entry) => entry.id === chosen);
   const replace = (next: ProviderInfo) => setList((current) => current.map((entry) => (entry.id === next.id ? next : entry)));
 
+  const card = (entry: ProviderInfo) => {
+    const badge = featuredProvider(entry.id)?.badge;
+    return (
+      <FieldLabel key={entry.id} htmlFor={`provider-${entry.id}`}>
+        <Field orientation="horizontal" className="items-center">
+          <ProviderLogo id={entry.id} className="size-9 rounded-lg" />
+          <FieldContent className="min-w-0">
+            <FieldTitle className="w-full flex-wrap gap-y-1">
+              {entry.label}
+              {/* Onboarding's Recommended heading already says it. */}
+              {badge && !(bare && badge === "Recommended") && <Badge variant="secondary">{badge}</Badge>}
+            </FieldTitle>
+            <FieldDescription>
+              <ProviderStatus provider={entry} />
+            </FieldDescription>
+          </FieldContent>
+          <RadioGroupItem value={entry.id} id={`provider-${entry.id}`} />
+        </Field>
+      </FieldLabel>
+    );
+  };
+  const groups = [
+    { title: "Recommended", entries: live.filter((entry) => featuredProvider(entry.id)) },
+    { title: "Other providers", entries: live.filter((entry) => !featuredProvider(entry.id)) },
+  ];
+
   const picker = (
     <>
-      <RadioGroup value={chosen ?? ""} onValueChange={(value) => setChosen(value as ProviderId)} className="grid gap-2 sm:grid-cols-2">
-        {live.map((entry) => {
-          const featured = featuredProvider(entry.id);
-          return (
-            <FieldLabel key={entry.id} htmlFor={`provider-${entry.id}`}>
-              <Field orientation="horizontal" className="items-center">
-                <ProviderLogo id={entry.id} className="size-9 rounded-lg" />
-                <FieldContent className="min-w-0">
-                  <FieldTitle className="w-full flex-wrap gap-y-1">
-                    {entry.label}
-                    {featured && <Badge variant="secondary">{featured.badge}</Badge>}
-                  </FieldTitle>
-                  <FieldDescription>
-                    <ProviderStatus provider={entry} />
-                  </FieldDescription>
-                </FieldContent>
-                <RadioGroupItem value={entry.id} id={`provider-${entry.id}`} />
-              </Field>
-            </FieldLabel>
-          );
-        })}
+      <RadioGroup value={chosen ?? ""} onValueChange={(value) => setChosen(value as ProviderId)} className={bare ? "gap-8" : "grid gap-2 sm:grid-cols-2"}>
+        {bare
+          ? live.length > 0 &&
+            groups.map(({ title, entries }) => (
+              <FieldSet key={title} className="gap-0">
+                <FieldLegend variant="label" className="mb-3">
+                  {title}
+                </FieldLegend>
+                <div className="grid gap-2 sm:grid-cols-2">{entries.map(card)}</div>
+              </FieldSet>
+            ))
+          : live.map(card)}
       </RadioGroup>
       {load.error && <FieldError>{load.error}</FieldError>}
     </>

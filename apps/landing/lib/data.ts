@@ -262,7 +262,7 @@ export type Agent = (typeof agents)[number];
 
 /** Real terminal output beside each step, index-matched to copy.steps.items. */
 export const stepLogs: string[][] = [
-  ["$ vmbridge", "VM Bridge 1.1.52 is running.", "  This machine         http://127.0.0.1:3774/dashboard"],
+  ["$ vmbridge", "VM Bridge 1.1.53 is running.", "  This machine         http://127.0.0.1:3774/dashboard"],
   ["Provider boxd connected", "Size: 2 vCPU, 8 GB", "Sleep after 5 idle minutes"],
   ['Pairing link "MacBook" created', "MacBook paired", "iPhone paired"],
   ["Using vm-df9bca", "Cloning the repository", "Registering the project with T3"],
@@ -276,7 +276,7 @@ export const stepLogs: string[][] = [
 export const cliScripts: string[][] = [
   [
     "$ vmbridge",
-    "VM Bridge 1.1.52 is running.",
+    "VM Bridge 1.1.53 is running.",
     "",
     "  This machine         http://127.0.0.1:3774/dashboard",
     "  Tailscale IP         http://100.101.102.103:3774/dashboard",
@@ -301,7 +301,7 @@ export const cliScripts: string[][] = [
     "Type it again: ********",
     "Password saved.",
   ],
-  ["$ vmbridge update", "VM Bridge 1.1.52 is up to date."],
+  ["$ vmbridge update", "VM Bridge 1.1.53 is up to date."],
   [
     "$ vmbridge opencode",
     "  ✓ Ready in 1.5s   opencode/18eb61dc from main on vm-df9bca",
