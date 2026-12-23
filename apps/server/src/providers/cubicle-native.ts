@@ -23,7 +23,12 @@ const timeoutMarginSeconds = 60;
 const inlineStdinBytes = 32 * 1024;
 /** How long a command may take to end once its output has, or once it was cancelled. */
 const settleMs = 60_000;
-const recentCommands = 20;
+/** Removing a command's files gets this long, so a slow delete never holds up a command that was stopped. */
+const cleanupMs = 5000;
+/** A download is given up when no more of the file arrives for this long. The SDK only limits the wait for its start. */
+const downloadIdleMs = 30_000;
+/** How far Cubicle's clock may be from this one when looking for a command by when it was sent. */
+const clockSkewMs = 5 * 60_000;
 // How long a new Box may take to run: Cubicle's own limits, 15 minutes when a snapshot's disk is copied first.
 const bootMs = 5 * 60_000;
 const busyMs = 15 * 60_000;
@@ -176,25 +181,36 @@ async function execute(cubicle: Cubicle, id: string, input: ExecInput): Promise<
     stdinPath = `${script}.in`;
     stdin = undefined;
   }
-  const discard = () => Promise.all([script, stdinPath].map((path) => path && files.remove(path).catch(() => {})));
+  // A file this does not get to in time stays in the VM, where only the VM's user can read it.
+  const discard = async () => {
+    const signal = AbortSignal.timeout(cleanupMs);
+    await Promise.all([script, stdinPath].map((path) => path && files.remove(path, { signal }).catch(() => {})));
+  };
+
+  // Cubicle runs each command in its own session and kills that whole process group when it is cancelled.
+  const stop = async (commandId: string) => {
+    const refused = await commands.cancel(commandId, { signal: AbortSignal.timeout(settleMs) }).then(() => undefined, (cause: unknown) => cause);
+    // Cubicle refuses to cancel a command that ended by itself a moment before. Only one that may still run is an error.
+    const ended = await commands.wait(commandId, { timeoutMs: settleMs }).catch(() => undefined);
+    if (!ended) throw refused ?? fail("Cubicle did not confirm that the command stopped.", "timeout", id);
+  };
 
   // A start whose answer never arrived may still have been accepted. Its command is found in the Box's history by the
   // script's path, which no other command has, and cancelled, so nothing runs on after the caller was told it failed.
-  // Only the newest commands are read, within a minute: the one looked for was sent a moment ago.
-  const cancelUnanswered = async () => {
-    let seen = 0;
-    for await (const command of commands.list({ limit: recentCommands, signal: AbortSignal.timeout(settleMs) })) {
+  // The history is newest first, so it is read back to when the command was sent, for at most a minute. Answers whether
+  // the command was found and is over: one that is not found may still arrive.
+  const cancelUnanswered = async (sentAt: number) => {
+    for await (const command of commands.list({ signal: AbortSignal.timeout(settleMs) })) {
       if (command.argv[1] === script) {
-        const refused = await commands.cancel(command.id).then(() => undefined, (cause: unknown) => cause);
-        const ended = await commands.wait(command.id, { timeoutMs: settleMs }).catch(() => undefined);
-        if (!ended) throw refused ?? fail("Cubicle did not confirm that the command stopped.", "timeout", id);
-        return;
+        await stop(command.id);
+        return true;
       }
-      if (++seen >= recentCommands) return;
+      if (Date.parse(command.createdAt) < sentAt - clockSkewMs) return false;
     }
+    return false;
   };
 
-  let sending = false;
+  let sentAt: number | undefined;
   let started: Command;
   try {
     // An upload that hangs ends with the command's own time, or when the caller stops it.
@@ -212,28 +228,21 @@ async function execute(cubicle: Cubicle, id: string, input: ExecInput): Promise<
     if (sent) throw sent.cause;
     const timeoutSeconds = input.timeoutMs > 0 ? Math.min(maxCommandSeconds, Math.ceil(input.timeoutMs / 1000) + timeoutMarginSeconds) : maxCommandSeconds;
     // The key lets the SDK send the request again after a lost answer without running the command twice.
-    sending = true;
+    sentAt = Date.now();
     started = await commands.start(["bash", script], { stdin, timeoutSeconds, idempotencyKey: tag, signal: upload?.signal });
   } catch (cause) {
-    // Stopped is only reported when nothing was left running, or what was is confirmed over.
-    const settled = sending ? await cancelUnanswered().then(() => true, () => false) : false;
+    // Its files go first, so a command that still arrives finds nothing to run.
     await discard();
-    if (settled && over()) return stopped;
+    // Stopped is only reported when the command is confirmed over.
+    const settled = sentAt !== undefined && (await cancelUnanswered(sentAt).catch(() => false));
+    if (over()) {
+      if (settled) return stopped;
+      throw fail("The command ran out of time or was stopped before Cubicle confirmed it, so it may still have run.", input.signal?.aborted ? "aborted" : "timeout", id);
+    }
     throw mapError(cause, id);
   }
 
-  // Cubicle runs each command in its own session and kills that whole process group when it is cancelled.
-  const cancel = async () => {
-    try {
-      const refused = await commands.cancel(started.id).then(() => undefined, (cause: unknown) => cause);
-      const ended = await commands.wait(started.id, { timeoutMs: settleMs }).catch(() => undefined);
-      // Cubicle refuses to cancel a command that ended by itself a moment before. Only one that may still run is an error.
-      if (refused !== undefined && !ended) throw refused;
-      if (!ended) throw fail("Cubicle did not confirm that the command stopped.", "timeout", id);
-    } finally {
-      await discard();
-    }
-  };
+  const cancel = () => stop(started.id).finally(discard);
 
   const reading = new AbortController();
   const pump = async (stream: "stdout" | "stderr") => {
@@ -288,11 +297,17 @@ function fileInfo(entry: CubicleFile): FileInfo {
   };
 }
 
-export function cubicleNative(apiKey: () => string, fetch?: Fetch) {
+export function cubicleNative(apiKey: () => string, fetch?: Fetch, idleMs = downloadIdleMs) {
   let current: { key: string; cubicle: Cubicle } | undefined;
   // A preview's token is given once, when it is made, and making it again replaces the token every open connection
-  // uses. So each port's preview is made once and kept for as long as this driver and its API key live.
+  // uses. So each port's preview is made once and kept until the VM sleeps or wakes, when no connection is open, or the
+  // API key changes. A token replaced outside VM Bridge, as in Cubicle's dashboard, is then made again too.
   const previews = new Map<string, Promise<Preview>>();
+  // The last request to make each port's preview. The next one waits for it: a forgotten request that reached Cubicle
+  // late would replace the newer token.
+  const making = new Map<string, Promise<unknown>>();
+  // Boxes whose delete Cubicle refuses for now as busy, tried again in the background.
+  const deleting = new Set<string>();
   const forget = (id: string) => {
     for (const name of previews.keys()) if (name.startsWith(`${id}:`)) previews.delete(name);
   };
@@ -307,17 +322,39 @@ export function cubicleNative(apiKey: () => string, fetch?: Fetch) {
   };
 
   /** One of the driver's own commands in the VM. Its arguments hold paths only, never file contents or secrets. */
-  const own = (id: string, script: string, ...args: string[]) =>
+  const own = (id: string, script: string, args: string[] = [], signal?: AbortSignal) =>
     call(id, async () => {
-      const result = await client().boxes.exec(id, ["sh", "-c", script, "sh", ...args], { timeoutSeconds: ownCommandSeconds });
+      const result = await client().boxes.exec(id, ["sh", "-c", script, "sh", ...args], { timeoutSeconds: ownCommandSeconds, signal });
       if (result.exitCode !== 0) throw fail(`Cubicle command failed (${result.exitCode}): ${result.stderr.trim().slice(0, 300)}`, "provider", id);
       return result.stdout;
     });
 
+  /** Reads a whole file, for as long as more of it keeps arriving. */
+  const download = async (id: string, path: string) => {
+    const idle = new AbortController();
+    const stream = await client().boxes.files(id).read(path, { format: "stream", signal: idle.signal });
+    const reader = stream.getReader();
+    const chunks: Uint8Array[] = [];
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      for (;;) {
+        timer = setTimeout(() => idle.abort(), idleMs);
+        const { done, value } = await reader.read();
+        clearTimeout(timer);
+        if (done) return new Uint8Array(Buffer.concat(chunks));
+        chunks.push(value);
+      }
+    } catch {
+      throw idle.signal.aborted ? fail(`Cubicle stopped sending ${path}.`, "timeout", id, true) : fail(`The download of ${path} from Cubicle broke off.`, "unavailable", id, true);
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
   const list = (labels: Record<string, string>) =>
     call(undefined, async () => {
       const found: SandboxInfo[] = [];
-      for await (const box of client().boxes.list({ labels, limit: 200 })) found.push(sandboxInfo(box));
+      for await (const box of client().boxes.list({ labels, limit: 200 })) if (!deleting.has(box.id)) found.push(sandboxInfo(box));
       return found;
     });
 
@@ -382,9 +419,34 @@ export function cubicleNative(apiKey: () => string, fetch?: Fetch) {
 
     list,
 
+    /**
+     * A busy Box is deleted in the background, as waiting would hold up the base snapshot it was just used for by
+     * minutes. `list` leaves it out meanwhile. If VM Bridge stops first, or it stays busy, `Fleet.reconcile` finds it.
+     */
     async destroy(id) {
       forget(id);
-      await call(id, () => unbusy(() => client().boxes.delete(id)));
+      if (deleting.has(id)) return;
+      const first = client();
+      try {
+        await first.boxes.delete(id);
+      } catch (cause) {
+        if (!(cause instanceof CubicleApiError) || cause.reason !== "box_busy") throw mapError(cause, id);
+        deleting.add(id);
+        // With the key saved by then, or this one once it is removed.
+        const current = () => {
+          try {
+            return client();
+          } catch {
+            return first;
+          }
+        };
+        void unbusy(() => current().boxes.delete(id))
+          .catch((error) => {
+            const failure = mapError(error, id);
+            if (failure.code !== "not_found") console.error(`[cubicle] Box ${id} is not deleted yet: ${failure.message}`);
+          })
+          .finally(() => deleting.delete(id));
+      }
     },
 
     exec: (id, input) => execute(client(), id, input),
@@ -394,13 +456,12 @@ export function cubicleNative(apiKey: () => string, fetch?: Fetch) {
       writeCreatesParents: true,
       read: (id, path) =>
         call(id, async () => {
-          const files = client().boxes.files(id);
           try {
-            return await files.read(path, { format: "bytes" });
+            return await download(id, path);
           } catch (cause) {
             // Cubicle reads no symlinks, so a link is followed in the VM first.
             if (!(cause instanceof CubicleApiError) || errno(cause) !== "ELOOP") throw cause;
-            return files.read((await own(id, 'realpath -- "$1"', path)).trim(), { format: "bytes" });
+            return download(id, (await own(id, 'realpath -- "$1"', [path])).trim());
           }
         }),
       async write(id, path, data) {
@@ -414,11 +475,13 @@ export function cubicleNative(apiKey: () => string, fetch?: Fetch) {
         }),
       stat: (id, path) => call(id, async () => fileInfo(await client().boxes.files(id).getInfo(path))),
       async remove(id, path, { recursive }) {
-        if (recursive) await own(id, 'rm -rf -- "$1"', path);
+        // The SDK removes its own folder for a command that was stopped before it reports it, and does not mind a failure.
+        const signal = path.startsWith("/tmp/.sandbox-sdk/runs/") ? AbortSignal.timeout(cleanupMs) : undefined;
+        if (recursive) await own(id, 'rm -rf -- "$1"', [path], signal);
         else await call(id, () => client().boxes.files(id).remove(path));
       },
       async mkdir(id, path) {
-        await own(id, 'mkdir -p -- "$1"', path);
+        await own(id, 'mkdir -p -- "$1"', [path]);
       },
     },
 
@@ -427,15 +490,25 @@ export function cubicleNative(apiKey: () => string, fetch?: Fetch) {
       const name = `${id}:${port}`;
       const made = previews.get(name);
       if (made) return made;
+      const before = making.get(name);
       const pending = call(id, async () => {
-        const preview = await client().boxes.previews(id).create(port);
+        await before?.catch(() => {});
+        const { boxes } = client();
+        // An API key changed during the wait emptied the cache, yet this preview is made with the new key: keep it.
+        if (!previews.has(name)) previews.set(name, pending);
+        const preview = await boxes.previews(id).create(port);
         // Cubicle's edge removes this header before the request reaches the VM.
         return { url: preview.url, headers: { "X-Cubicle-Preview-Token": preview.token } };
       });
       previews.set(name, pending);
-      void pending.catch(() => {
-        if (previews.get(name) === pending) previews.delete(name);
-      });
+      making.set(name, pending);
+      void pending
+        .catch(() => {
+          if (previews.get(name) === pending) previews.delete(name);
+        })
+        .finally(() => {
+          if (making.get(name) === pending) making.delete(name);
+        });
       return pending;
     },
 
@@ -443,9 +516,13 @@ export function cubicleNative(apiKey: () => string, fetch?: Fetch) {
 
     async pause(id) {
       await call(id, () => client().boxes.pause(id));
+      // Only once it sleeps: a pause that failed leaves connections open that still use the token.
+      forget(id);
     },
 
     async resume(id) {
+      // Before the start, so a preview made as soon as the VM runs is kept. Covers a pause Cubicle made on its own.
+      forget(id);
       await call(id, () => client().boxes.start(id));
     },
 

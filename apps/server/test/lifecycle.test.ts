@@ -192,7 +192,12 @@ function setup(skillRoots?: string[]) {
     run: async (command: string, options: { stdin?: string } = {}) => {
       calls.push(command);
       if (command === "bash -s") return runProgram(options.stdin!);
-      if (command.includes("auth session issue")) return ok("token");
+      // The token goes to a file, as a provider may keep what commands print.
+      const session = /auth session issue .* > (\S+)$/.exec(command)?.[1];
+      if (session) {
+        files[session] = "token\n";
+        return ok();
+      }
       if (command.includes("well-known")) return server.running ? ok(JSON.stringify({ orchestrationProtocolVersion: 2 })) : failed;
       if (command.startsWith("rm -f ")) for (const path of command.slice(6).split(" ")) delete files[path];
       if (command.includes(" schedule ||")) return ok(opencode.schedule);
